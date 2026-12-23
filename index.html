@@ -54,6 +54,17 @@ dialog .glass{border:none;background:#fff3;box-shadow:none}
 @media(min-width:701px) and (max-width:850px){main .dock.glass{gap:9px;padding:12px;border-radius:32px}.brand{gap:6px}main .card{border-radius:20px}}
 @media(max-width:700px){main .dock.glass{padding:10px;gap:8px;border-radius:26px}main .card{border-radius:16px}main .cta.glass{height:50px;padding:0 6px 0 20px;gap:16px}main .cta svg{width:36px;height:36px;padding:8px}.tools{gap:8px}.round.glass{width:43px;height:43px}}
 @media(prefers-reduced-motion:reduce){nav .selector{transition:none}}
+main.lensed nav button{color:transparent;text-shadow:none}
+main.lensed nav .selector{background:none}
+main.lensed nav.glass{background:none}
+nav.glass{touch-action:pan-y;user-select:none;-webkit-user-select:none}
+nav.scrub .selector{transition:scale .15s}
+nav.scrub button{cursor:grabbing}
+nav button{font-weight:500;transition:none}
+nav .selector{transition:translate .57s cubic-bezier(.22,.82,.24,1.07),scale .28s}
+nav:active .selector{scale:1.045 1.07}
+nav button:focus-visible{outline:2px solid white;outline-offset:-2px}
+@media(forced-colors:active){main.lensed nav button{color:ButtonText}}
 </style>
 
 <main>
@@ -87,13 +98,39 @@ function show(n){
 const nav=$('nav'),reduce=matchMedia('(prefers-reduced-motion:reduce)')
 const slider=document.createElement("span");slider.className="selector";nav.append(slider)
 let wake=()=>{}
-function slide(k){nav.style.setProperty('--tab',k*100+'%');wake(550)}
-all('nav button').forEach((btn,k)=>{
- btn.onpointerenter=btn.onfocus=()=>slide(k)
- btn.onpointerdown=()=>slide(k)
+let drag=null,blockClick=false,offset=0,track=0
+const buttons=[...all('nav button')]
+function slide(k){nav.style.setProperty('--tab',k*100+'%');wake(650)}
+buttons.forEach((btn,k)=>{
+ btn.onpointerenter=e=>{if(!drag&&e.pointerType==='mouse')slide(k)}
+ btn.onfocus=()=>{if(!drag)slide(k)}
+ btn.onpointerdown=e=>{
+  if(!e.isPrimary||e.button!==0)return
+  blockClick=false;drag={id:e.pointerId,x:e.clientX,index:k,value:k,step:btn.offsetWidth,moved:false}
+  btn.setPointerCapture(e.pointerId);slide(k)
+ }
 })
-nav.onpointerleave=()=>{if(!dlg.open)slide(0)}
-nav.onfocusout=()=>{if(!dlg.open)slide(0)}
+nav.addEventListener('pointermove',e=>{
+ if(!drag||e.pointerId!==drag.id)return
+ const dx=e.clientX-drag.x
+ if(!drag.moved&&Math.abs(dx)<4)return
+ drag.moved=true;nav.classList.add('scrub')
+ drag.value=Math.max(0,Math.min(2,drag.index+dx/drag.step))
+ offset=(1-drag.value)*drag.step
+ slide(drag.value)
+})
+function finish(e){
+ if(!drag||e.pointerId!==drag.id)return
+ const k=Math.round(drag.value),moved=drag.moved
+ drag=null;offset=0;nav.classList.remove('scrub')
+ if(!moved)return
+ blockClick=true;slide(k)
+ if(e.type==='pointerup'){if(k)panel(k);else show(0)}else slide(0)
+}
+nav.onpointerup=nav.onpointercancel=finish
+nav.addEventListener('click',e=>{if(blockClick&&e.detail){e.preventDefault();e.stopImmediatePropagation()}blockClick=false},true)
+nav.onpointerleave=()=>{if(!dlg.open&&!drag)slide(0)}
+nav.onfocusout=()=>{if(!dlg.open&&!drag)slide(0)}
 dlg.onclose=()=>slide(0)
 function reveal(k){
  const source=k?all('nav button')[k]:$('.cta')
@@ -118,7 +155,15 @@ async function liquid(){
  uniform vec4 box,photo,prior;
  uniform vec2 light,screenSize;
  uniform vec4 sliderBox;uniform float radius,blend,press,mobile;
- uniform sampler2D now,old;
+ uniform sampler2D now,old,ink,sharpA,sharpB;
+ uniform float shift,speed;
+ vec3 detail(vec2 p){
+  return mix(texture2D(sharpB,(p-prior.xy)/prior.zw).rgb,texture2D(sharpA,(p-photo.xy)/photo.zw).rgb,blend);
+ }
+ float glyph(vec2 p){
+  vec2 t=p/box.zw;
+  return texture2D(ink,clamp(t,0.,1.)).a*step(0.,t.x)*step(t.x,1.);
+ }
  vec3 sampleScene(vec2 p){
   vec3 c=mix(texture2D(old,(p-prior.xy)/prior.zw).rgb,texture2D(now,(p-photo.xy)/photo.zw).rgb,blend);
   vec2 f=p/screenSize;
@@ -132,32 +177,60 @@ async function liquid(){
   float depth=radius-length(arc)-min(max(q.x,q.y),0.);
   if(depth<0.)discard;
   vec2 n=arc/max(.0001,length(arc))*sign(local);
-  float rim=1.-smoothstep(0.,min(8.,radius*.36),depth);
-  float bend=(10.+press*4.)*rim*rim+rim*3.;
-  vec2 at=box.xy+p-n*bend-local*.042;
+  vec2 world=box.xy+p;
+  vec2 l=normalize(light-world+vec2(.001));
+  vec2 axis=normalize(vec2(-.46,-.88)+.41*l);
+  float rim=1.-smoothstep(0.,min(12.,radius*.51),depth);
+  // Trace a rounded glass edge. The surface becomes flat in the centre.
+  float sinI=.96*rim;
+  float ray=asin(sinI)-asin(sinI/1.49);
+  vec2 at=world-n*tan(ray)*(22.+press*7.)-local*.026;
+  float lens=0.,edge=0.,bevel=0.,spark=0.;
+  vec2 readPos=p-vec2(shift,0.);
   if(sliderBox.w>0.){
-    vec2 v=box.xy+p-sliderBox.xy-sliderBox.zw*.5;
+    vec2 v=world-sliderBox.xy-sliderBox.zw*.5;
     float r=sliderBox.w*.5;
-    vec2 diff=v-vec2(clamp(v.x,r-sliderBox.z*.5,sliderBox.z*.5-r),0.);
-    float m=length(diff);
-    at-=diff/max(m,.01)*smoothstep(.38*r,r,m)*(1.-smoothstep(r-2.,r+1.,m))*9.;
+    vec2 delta=v-vec2(clamp(v.x,r-sliderBox.z*.5,sliderBox.z*.5-r),0.);
+    float m=length(delta),inside=r-m;
+    vec2 normal=delta/max(.001,m);
+    lens=smoothstep(-.38,.42,inside);
+    float curve=1.-smoothstep(0.,r*.68,inside);
+    float slope=min(.986,.985*curve);
+    float deflect=tan(asin(slope)-asin(slope/1.5))*r*.65;
+    // The foreground lettering sits closer to the lens than the landscape.
+    readPos-=lens*(v*.041+normal*deflect*.72);
+    at-=lens*(v*.08+normal*deflect*1.6);
+    edge=1.-smoothstep(.04,1.16,abs(inside));
+    bevel=lens*exp(-max(0.,inside)*.42);
+    spark=pow(abs(dot(normal,axis)),3.);
   }
-  vec2 d=vec2(2.1,0.);
-  vec3 col=sampleScene(at)*.36+.16*(sampleScene(at+d)+sampleScene(at-d)+sampleScene(at+d.yx)+sampleScene(at-d.yx));
-  vec2 l=normalize(light-box.xy-p+vec2(.01));
-  // Frosted core with a narrow, directionally lit meniscus
+  vec3 soft=sampleScene(at);
+  vec3 clear=detail(at);
+  vec3 col=mix(soft,clear, .13+.48*rim+.21*lens+.12*press);
   float lum=dot(col,vec3(.2126,.7152,.0722));
-  col=mix(vec3(lum),col,1.28);
-  col=mix(col,vec3(.39,.39,.41),.23);
-  col*=1.-.32*smoothstep(.32,.85,lum);
-  col+=vec3(.035+.018*(1.-uv.y)+press*.1);
-  vec2 axis=normalize(vec2(-.69,-.73)+.22*l);
+  col=mix(vec3(lum),col,1.17);
+  col=mix(col,vec3(.25,.26,.29),.18);
+  col*=1.-.27*smoothstep(.3,.86,lum);
+  col+=vec3(.042+.02*(1.-uv.y)+press*.062);
   float facet=abs(dot(n,axis));
   float glint=pow(max(0.,dot(n,l)),8.);
-  float line=1.-smoothstep(.78,1.98,depth);
-  float reflected=.13+.62*pow(facet,2.6)+.17*glint;
-  float halo=(.012+.08*facet)*exp(-depth*.54);
-  col=mix(col,vec3(1.),min(.92,line*reflected+halo));
+  float line=1.-smoothstep(.45,1.52,depth);
+  float reflected=.09+.51*pow(facet,2.8)+.17*glint;
+  float halo=(.014+.095*facet)*exp(-depth*.44);
+  if(sliderBox.w>0.){
+    col=col*.51+vec3(.012,.014,.021);
+    col=mix(col,col*1.06+vec3(.064+.015*press),lens);
+
+    vec2 fringe=vec2(.38*bevel,0.);
+    vec3 mask=vec3(glyph(readPos+fringe),glyph(readPos),glyph(readPos-fringe));
+    mask*=smoothstep(1.,20.,min(p.x,box.z-p.x));
+    vec3 tone=mix(vec3(.995),vec3(1.,.86,.24),lens);
+    col*=1.-.27*glyph(readPos-vec2(0.,.85));
+    col=mix(col,tone,mask);
+    float moving=pow(max(0.,1.-abs(world.x-sliderBox.x-sliderBox.z*.5)/max(1.,sliderBox.z*.5)),2.);
+    col+=vec3(.045*bevel+edge*(.085+.32*spark+.18*speed*moving));
+  }
+  col=mix(col,vec3(1.),min(.93,line*reflected+halo));
   gl_FragColor=vec4(col,smoothstep(0.,.65,depth));
  }`)
  gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog))
@@ -165,6 +238,15 @@ async function liquid(){
  const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf)
  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW)
  const pos=gl.getAttribLocation(prog,'xy');gl.enableVertexAttribArray(pos);gl.vertexAttribPointer(pos,2,gl.FLOAT,false,0,0)
+ function upload(unit,img){
+  gl.activeTexture(gl.TEXTURE0+unit)
+  const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t)
+  for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,p,gl.CLAMP_TO_EDGE)
+  for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,p,gl.LINEAR)
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img)
+  return t
+ }
+ const sharp=pics.map(img=>upload(3,img))
  const tex=pics.map(img=>{
   const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t)
   for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,p,gl.CLAMP_TO_EDGE)
@@ -182,13 +264,30 @@ async function liquid(){
   const pixels=ctx.getImageData(pad,pad,w,h)
   gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,pixels);return t
  })
- const loc=Object.fromEntries('sliderBox box photo prior light screenSize radius blend press mobile now old'.split(' ').map(k=>[k,gl.getUniformLocation(prog,k)]))
+ const loc=Object.fromEntries('ink shift speed sharpA sharpB sliderBox box photo prior light screenSize radius blend press mobile now old'.split(' ').map(k=>[k,gl.getUniformLocation(prog,k)]))
  gl.uniform1i(loc.old,1);gl.uniform1i(loc.now,0)
+ gl.uniform1i(loc.ink,2);gl.uniform1i(loc.sharpA,3);gl.uniform1i(loc.sharpB,4)
+ let labelTexture,labelKey='',previousCenter=0,previousTime=0
+ function paintLabels(r){
+  const key=r.width+'-'+r.height
+  if(labelKey===key)return
+  labelKey=key
+  const d=3,layer=document.createElement('canvas')
+  layer.width=Math.round(r.width*d);layer.height=Math.round(r.height*d)
+  const c=layer.getContext('2d');c.scale(d,d);c.textAlign='center';c.textBaseline='middle';c.fillStyle='white'
+  buttons.forEach(btn=>{
+    const st=getComputedStyle(btn),b=btn.getBoundingClientRect()
+    c.font=st.fontWeight+' '+st.fontSize+' '+st.fontFamily
+    c.fillText(btn.textContent,b.left-r.left+b.width/2,b.top-r.top+b.height/2+.5)
+  })
+  if(labelTexture)gl.deleteTexture(labelTexture)
+  labelTexture=upload(2,layer)
+ }
  canvas.setAttribute('aria-hidden','true');main.prepend(canvas)
  let last=i,active=i,start=-2000,end=0,raf=0,mx=0,my=0,down=null
  function draw(time){
   raf=0
-  const root=main.getBoundingClientRect(),w=root.width,h=root.height,s=Math.min(2,Math.max(1.5,devicePixelRatio))
+  const root=main.getBoundingClientRect(),w=root.width,h=root.height,s=Math.min(2,Math.max(1,2300/w))
   if(canvas.width!==Math.round(w*s)||canvas.height!==Math.round(h*s)){canvas.width=Math.round(w*s);canvas.height=Math.round(h*s)}
   if(active!==i){last=active;active=i;start=time}
   const v=reduce.matches?1:Math.min(1,(time-start)/800)
@@ -199,8 +298,13 @@ async function liquid(){
    const pic=pics[j],r=pic.getBoundingClientRect(),scale=Math.max(r.width/pic.naturalWidth,r.height/pic.naturalHeight)
    const a=pic.naturalWidth*scale,b=pic.naturalHeight*scale
    gl.activeTexture(gl.TEXTURE0+k);gl.bindTexture(gl.TEXTURE_2D,tex[j])
+   gl.activeTexture(gl.TEXTURE3+k);gl.bindTexture(gl.TEXTURE_2D,sharp[j])
    gl.uniform4f(k?loc.prior:loc.photo,r.x-root.x+(r.width-a)*parseFloat(getComputedStyle(pic).objectPosition)/100,r.y-root.y+(r.height-b)/2,a,b)
   })
+  paintLabels(nav.getBoundingClientRect())
+  const dt=Math.min(45,Math.max(1,time-previousTime));previousTime=time
+  track+=(offset-track)*(reduce.matches?1:1-Math.exp(-dt/(drag?102:92)))
+
   for(const el of items){
    const r=el.getBoundingClientRect();if(!r.width)continue
    const x=r.x-root.x,y=r.y-root.y
@@ -208,17 +312,23 @@ async function liquid(){
    gl.uniform4f(loc.box,x,y,r.width,r.height)
    if(el===nav){
     const a=slider.getBoundingClientRect()
-    gl.uniform4f(loc.sliderBox,a.x-root.x,a.y-root.y,a.width,a.height)
+    const base=a.x+a.width/2
+    const cx=Math.max(r.left+a.width/2+2,Math.min(r.right-a.width/2-2,base+track))
+    gl.uniform1f(loc.shift,cx-base)
+    const speed=Math.min(1,Math.abs(cx-previousCenter)/dt);previousCenter=cx
+    const grow=Math.min(8,speed*7)
+    gl.uniform1f(loc.speed,speed)
+    gl.uniform4f(loc.sliderBox,cx-a.width/2-grow-root.x,a.y-root.y,a.width+2*grow,a.height)
    }else gl.uniform4f(loc.sliderBox,0,0,0,0)
    gl.uniform1f(loc.radius,Math.min(r.height/2,r.width/2,parseFloat(getComputedStyle(el).borderRadius)))
    gl.uniform1f(loc.press,el===down?1:0);gl.drawArrays(gl.TRIANGLE_STRIP,0,4)
   }
-  main.classList.add('lensed')
+  if(!gl.isContextLost())main.classList.add('lensed')
   if(time<end||v<1)raf=requestAnimationFrame(draw)
  }
  wake=(ms=0)=>{end=Math.max(end,performance.now()+ms);if(!raf)raf=requestAnimationFrame(draw)}
  main.addEventListener('pointermove',e=>{mx=e.clientX;my=e.clientY;wake()},{passive:true})
- main.addEventListener('pointerdown',e=>{down=e.target.closest('.glass');wake(220)})
+ main.addEventListener('pointerdown',e=>{mx=e.clientX;my=e.clientY;down=e.target.closest('.glass');wake(220)})
  for(const evt of ['pointerup','pointercancel','blur'])window.addEventListener(evt,()=>{down=null;wake(550)})
  new ResizeObserver(()=>wake(120)).observe(main)
  canvas.onwebglcontextlost=e=>{e.preventDefault();cancelAnimationFrame(raf);wake=()=>{};main.classList.remove('lensed')}
@@ -242,7 +352,7 @@ dlg.onclick=e=>{if(e.target===dlg&&!dlg.matches(':hover'))dlg.close()}
 onkeydown=e=>{if(!dlg.open&&['ArrowLeft','ArrowRight'].includes(e.key))show(i+(e.key==='ArrowLeft'?-1:1))}
 let x
 $('main').ontouchstart=e=>x=e.touches[0].clientX
-$('main').ontouchend=e=>{let d=x-e.changedTouches[0].clientX;if(Math.abs(d)>55)show(i+Math.sign(d))}
+$('main').ontouchend=e=>{if(nav.contains(e.target))return;let d=x-e.changedTouches[0].clientX;if(Math.abs(d)>55)show(i+Math.sign(d))}
 all('.glass').forEach(el=>el.onpointermove=e=>{let r=el.getBoundingClientRect();el.style.setProperty('--x',e.clientX-r.left+'px');el.style.setProperty('--y',e.clientY-r.top+'px')})
 all('.glass').forEach(el=>el.onpointerleave=()=>el.style.removeProperty('--x'))
 if(!document.fullscreenEnabled)$('#full').remove()
